@@ -204,3 +204,38 @@ def test_module_entrypoint_calls_server_main(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.warns(RuntimeWarning, match="found in sys.modules"):
         runpy.run_module("tidal_mcp.__main__", run_name="__main__")
     assert called == [True]
+
+
+def test_session_sync_failure_preserves_previous_login(monkeypatch, tmp_path):
+    import stat
+
+    destination = tmp_path / "session.json"
+    destination.write_bytes(b"previous")
+
+    def fail(fd):
+        assert stat.S_IMODE(auth_cli.os.fstat(fd).st_mode) == 0o600
+        assert destination.read_bytes() == b"previous"
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(auth_cli.os, "fsync", fail)
+    with pytest.raises(OSError, match="sync failed"):
+        auth_cli._save_session_securely(LoginSession(), destination)
+    assert destination.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_timeout_configured_before_oauth(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    import requests
+
+    class Session(LoginSession):
+        request_session = requests.Session()
+
+        def login_oauth(self):
+            assert self.request_session.get_adapter("https://login.tidal.com").timeout == 7.5
+            return super().login_oauth()
+
+    monkeypatch.setattr(auth_cli.tidalapi, "Session", Session)
+    config = replace(settings(tmp_path), http_timeout_seconds=7.5)
+    assert auth_cli.authenticate(config, open_browser=False) == 0

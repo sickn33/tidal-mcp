@@ -406,3 +406,26 @@ def test_derived_export_shares_the_atomic_writer(tmp_path: Path, monkeypatch) ->
             payload={"a": 1},
         )
     assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize("items", [[], [track("1", title="Déjà\n東京"), track("2")]])
+def test_streamed_json_matches_indented_utf8_bytes(tmp_path, items):
+    from tidal_mcp.exports import render_derived_json
+
+    payload = {
+        "track_count": len(items),
+        "tracks": [t.model_dump(exclude_none=True) for t in items],
+    }
+    expected = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode()
+    assert render_derived_json(payload).encode() == expected
+    result = write_export(
+        export_dir=tmp_path,
+        playlist_id="p",
+        title=None,
+        tracks=items,
+        export_format="json",
+        name=None,
+        truncated=False,
+    )
+    assert Path(result.path).read_bytes() == expected
+    assert result.bytes_written == len(expected)

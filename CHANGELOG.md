@@ -5,6 +5,23 @@ All notable changes to TIDAL MCP are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-08
+
+### Performance and resilience
+
+- Cache repeated reads with configurable expiry and capacity. Invalidate cached results
+  across processes after mutations.
+- Apply HTTP timeouts and retry eligible reads after transient failures.
+- Reduce repeated work in recommendation filtering and stream playlist exports to disk.
+- Bound nested catalog output to reduce token usage and initialize the default MCP server
+  lazily to reduce import latency.
+
+### Drafts and authentication
+
+- Validate stored draft records, reject symlinks and oversized files, and bound cleanup work.
+  Verify account ownership and recheck expiry when claiming a draft for commit.
+- Persist refreshed login data atomically so a failed save preserves the previous session.
+
 ## [1.5.0] - 2026-11-20
 
 - Search saved tracks across title, primary artist, and album with

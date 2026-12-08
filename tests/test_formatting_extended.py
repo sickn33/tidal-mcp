@@ -238,3 +238,40 @@ def test_absent_fetched_window_keeps_the_length_sentinel() -> None:
     assert spilling.count == 3
     assert spilling.has_more is True
     assert spilling.next_offset == 3
+
+
+def test_missing_media_ids_are_rejected():
+    import pytest
+
+    for kind in ("Track", "Album", "Artist", "Playlist"):
+        with pytest.raises(ValueError, match="without an id"):
+            public_item(object_named(kind))
+
+
+def test_catalog_count_skips_missing_items_and_consumes_source_positions():
+    page = format_catalog_result("list", [None, *nodes(2)], limit=2, offset=10)
+    assert page.count == len(page.items) == 1
+    assert page.next_offset == 12
+
+
+def test_self_referential_dataclass_stops_at_depth_limit():
+    @dataclass
+    class Node:
+        child: object = None
+
+    value = Node()
+    value.child = value
+    assert _safe_json(value, depth=3) == {"child": {"child": None}}
+
+
+def test_nested_width_budget_preserves_root_values_and_text() -> None:
+    numbers = list(range(60))
+    mapping = {"_private": True, **{str(i): i for i in numbers}}
+    result = format_catalog_result("browse", [numbers, mapping]).value
+    assert result[0] == [*numbers[:50], {"truncated": True, "omitted_items": 10}]
+    assert result[1] == {**{str(i): i for i in numbers[:50]}, "_truncated_keys": 10}
+    assert _safe_json(numbers) == numbers
+    assert _safe_json(mapping) == {str(i): i for i in numbers}
+    assert _safe_json([numbers[:50]]) == [numbers[:50]]
+    lyrics = "line\n" * 1000
+    assert public_item(object_named("Lyrics", lyrics=lyrics)).details["lyrics"] == lyrics

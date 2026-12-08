@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from threading import Lock
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -98,6 +99,12 @@ def _make_read_handler(runtime: Runtime, spec: ReadToolSpec) -> Any:
     return handler
 
 
+def _client_account_id(client: Any) -> str | None:
+    user = getattr(getattr(client, "session", None), "user", None)
+    raw = getattr(user, "id", None)
+    return str(raw) if raw not in (None, "") else None
+
+
 def _make_preview_handler(runtime: Runtime, spec: MutationToolSpec) -> Any:
     async def handler(**kwargs: Any) -> ActionDraft:
         payload = {key: value for key, value in kwargs.items() if value is not None}
@@ -106,16 +113,19 @@ def _make_preview_handler(runtime: Runtime, spec: MutationToolSpec) -> Any:
         if spec.action == "edit_playlist" and not ({"title", "description"} & payload.keys()):
             raise ToolError("Provide at least one of title or description for a playlist edit.")
         try:
+            client = await runtime.connected_client()
             preview = await asyncio.to_thread(
-                (await runtime.connected_client()).preview_mutation,
+                client.preview_mutation,
                 spec.action,
                 payload,
             )
-            record = runtime.draft_store.create_action(
+            record = await asyncio.to_thread(
+                runtime.draft_store.create_action,
                 action=spec.action,
                 payload=payload,
                 preview=preview,
                 destructive=spec.destructive,
+                account_id=_client_account_id(client),
             )
         except TidalMCPError as exc:
             raise _as_tool_error(exc) from exc
@@ -151,10 +161,10 @@ def create_server(runtime: Runtime | None = None) -> MCPServer:
         description="Local-first catalog, library, recommendation, and approved-playlist tools.",
         instructions=(
             "Use read-only tools freely when relevant. Never claim mood filtering is performed by "
-            "TIDAL. Playlist creation requires an exact preview followed by an approved commit "
-            "token."
+            "TIDAL. Every remote mutation requires user approval of its exact preview before "
+            "using the commit token."
         ),
-        version="1.5.0",
+        version="1.6.0",
     )
 
     @server.tool(title="Check TIDAL authentication", annotations=READ_ONLY)
@@ -509,6 +519,8 @@ def create_server(runtime: Runtime | None = None) -> MCPServer:
         except TidalMCPError as exc:
             raise _as_tool_error(exc) from exc
 
+    pending_commits: set[asyncio.Future[Any]] = set()
+
     async def commit_action(
         approval_token: str, *, required_action: str | None = None
     ) -> MutationResult:
@@ -518,15 +530,23 @@ def create_server(runtime: Runtime | None = None) -> MCPServer:
                 "only after the user explicitly enables mutations."
             )
         try:
-            record = active_runtime.draft_store.load_action(approval_token, allow_expired=True)
+            store = active_runtime.draft_store
+            record = await asyncio.to_thread(store.load_action, approval_token, allow_expired=True)
             if required_action is not None and record.action != required_action:
                 raise DraftError(
                     f"This token approves {record.action}, not {required_action}. "
                     "Use tidal_commit_action."
                 )
             if record.state == "committed" and record.result is not None:
+                if record.account_id is not None:
+                    client = await active_runtime.connected_client()
+                    if _client_account_id(client) != record.account_id:
+                        raise DraftError(
+                            "This approval draft belongs to a different TIDAL account. "
+                            "Create a fresh preview under the active account."
+                        )
                 return record.result
-            record = active_runtime.draft_store.load_action(approval_token)
+            record = await asyncio.to_thread(store.load_action, approval_token)
             if record.state == "committing":
                 raise DraftError(
                     "This draft was interrupted while committing. Inspect TIDAL before retrying "
@@ -537,25 +557,39 @@ def create_server(runtime: Runtime | None = None) -> MCPServer:
                     "This draft previously failed and cannot be retried safely. Inspect TIDAL and "
                     "create a fresh preview if needed."
                 )
-            active_runtime.draft_store.claim(record)
-            committing = active_runtime.draft_store.mark_action_committing(record)
-            try:
-                result = await asyncio.to_thread(
-                    (await active_runtime.connected_client()).execute_mutation,
-                    committing.action,
-                    committing.payload,
-                )
-            except TidalMCPError as exc:
-                active_runtime.draft_store.mark_action_failed(
-                    committing,
-                    "TIDAL did not confirm whether the mutation completed.",
-                )
+            client = await active_runtime.connected_client()
+            active_account = _client_account_id(client)
+            if record.account_id is None and active_account is not None:
                 raise DraftError(
-                    "TIDAL did not confirm the write. Inspect the target before creating a fresh "
-                    "preview; this token is locked to prevent duplicate effects."
-                ) from exc
-            active_runtime.draft_store.mark_action_committed(committing, result)
-            return result
+                    "This approval draft is missing its TIDAL account. "
+                    "Create a fresh preview under the active account."
+                )
+            if active_account != record.account_id:
+                raise DraftError(
+                    "This approval draft belongs to a different TIDAL account. "
+                    "Create a fresh preview under the active account."
+                )
+
+            def execute_commit() -> MutationResult:
+                committing = store.begin_commit(record)
+                try:
+                    result = client.execute_mutation(committing.action, committing.payload)
+                except Exception as exc:
+                    store.mark_action_failed(
+                        committing, "TIDAL did not confirm whether the mutation completed."
+                    )
+                    raise DraftError(
+                        "TIDAL did not confirm the write. Inspect the target before creating a "
+                        "fresh preview; this token is locked to prevent duplicate effects."
+                    ) from exc
+                store.mark_action_committed(committing, result)
+                return result
+
+            task = asyncio.create_task(asyncio.to_thread(execute_commit))
+            observer = asyncio.gather(task, return_exceptions=True)
+            pending_commits.add(observer)
+            observer.add_done_callback(pending_commits.discard)
+            return await asyncio.shield(task)
         except TidalMCPError as exc:
             raise _as_tool_error(exc) from exc
 
@@ -599,9 +633,24 @@ def create_server(runtime: Runtime | None = None) -> MCPServer:
     return server
 
 
-mcp = create_server()
+_default_mcp: MCPServer | None = None
+_default_lock = Lock()
+
+
+def _get_default_mcp() -> MCPServer:
+    global _default_mcp
+    with _default_lock:
+        if _default_mcp is None:
+            _default_mcp = create_server()
+        return _default_mcp
+
+
+def __getattr__(name: str) -> MCPServer:
+    if name == "mcp":
+        return _get_default_mcp()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
     logging.getLogger("tidalapi").setLevel(logging.WARNING)
-    mcp.run()
+    _get_default_mcp().run()

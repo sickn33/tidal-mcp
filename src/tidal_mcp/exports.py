@@ -11,6 +11,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -37,25 +38,28 @@ def safe_filename(name: str, *, suffix: str) -> str:
 
 def render_json(tracks: list[Track]) -> str:
     """Render an export as a stable JSON document."""
-    payload = {
-        "track_count": len(tracks),
-        "tracks": [track.model_dump(exclude_none=True) for track in tracks],
-    }
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return "".join(_json_chunks(tracks))
+
+
+def _json_chunks(tracks: list[Track]) -> Iterator[str]:
+    yield f'{{\n  "track_count": {len(tracks)},\n  "tracks": ['
+    for index, track in enumerate(tracks):
+        yield ",\n" if index else "\n"
+        entry = json.dumps(track.model_dump(exclude_none=True), indent=2, ensure_ascii=False)
+        yield "    " + entry.replace("\n", "\n    ")
+    yield "\n  ]\n}\n" if tracks else "]\n}\n"
 
 
 def render_m3u(tracks: list[Track]) -> str:
-    """Render an extended M3U playlist that points at TIDAL, not at local audio files.
+    """Render an extended M3U playlist using public TIDAL URLs."""
+    return "".join(_m3u_chunks(tracks))
 
-    The entries use each track's public TIDAL URL, because this project never downloads media.
-    The duration is the extended-M3U field, and it is emitted only when known.
-    """
-    lines = ["#EXTM3U"]
+
+def _m3u_chunks(tracks: list[Track]) -> Iterator[str]:
+    yield "#EXTM3U\n"
     for track in tracks:
         duration = track.duration_seconds if track.duration_seconds is not None else -1
-        lines.append(f"#EXTINF:{duration},{track.artist} - {track.title}")
-        lines.append(track.url)
-    return "\n".join(lines) + "\n"
+        yield f"#EXTINF:{duration},{track.artist} - {track.title}\n{track.url}\n"
 
 
 def write_export(
@@ -75,7 +79,7 @@ def write_export(
     overwritten, because silently replacing a file the user made is not recoverable.
     """
     suffix = ".json" if export_format == "json" else ".m3u"
-    content = render_json(tracks) if export_format == "json" else render_m3u(tracks)
+    content = _json_chunks(tracks) if export_format == "json" else _m3u_chunks(tracks)
     target, written = _write_atomically(
         export_dir=export_dir,
         suggested_name=name or title or "tidal-playlist",
@@ -99,7 +103,7 @@ def _write_atomically(
     export_dir: Path,
     suggested_name: str,
     suffix: str,
-    content: str,
+    content: Iterable[str],
 ) -> tuple[Path, int]:
     """Write content into the export directory without ever clobbering an existing file.
 
@@ -108,13 +112,15 @@ def _write_atomically(
     through a temporary file that is moved into place only once it is complete.
     """
     filename = safe_filename(suggested_name, suffix=suffix)
-    data = content.encode("utf-8")
     try:
         directory = ensure_private_directory(export_dir).absolute()
         target = directory / filename
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=".tidal-export-") as temporary:
-            temporary.write(data)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=directory, prefix=".tidal-export-"
+        ) as temporary:
+            temporary.writelines(content)
             temporary.flush()
+            written = os.fstat(temporary.fileno()).st_size
             # Publish the completed inode only if this name is still available.
             try:
                 os.link(temporary.name, target)
@@ -127,12 +133,17 @@ def _write_atomically(
             "Could not save the export. Check free space, directory permissions, and "
             "support for hard links in the configured export directory."
         ) from exc
-    return target, len(data)
+    return target, written
 
 
 def render_derived_json(payload: dict[str, Any]) -> str:
     """Render a derived result, such as a summary or a comparison, as a JSON document."""
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return "".join(_derived_chunks(payload))
+
+
+def _derived_chunks(payload: dict[str, Any]) -> Iterator[str]:
+    yield from json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(payload)
+    yield "\n"
 
 
 def write_derived_export(
@@ -148,7 +159,7 @@ def write_derived_export(
     M3U would have no meaning. They share the track export's safety guarantees because they go
     through the same writer.
     """
-    content = render_derived_json(payload)
+    content = _derived_chunks(payload)
     target, written = _write_atomically(
         export_dir=export_dir,
         suggested_name=suggested_name,

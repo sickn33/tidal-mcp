@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from collections import Counter
-from collections.abc import Sequence
+import time
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from copy import deepcopy
 from pathlib import Path
+from threading import RLock
 from typing import Any, NoReturn, Protocol
+from uuid import uuid4
 
 import requests
 import tidalapi
 import tidalapi.types as tidal_types
-from tidalapi.exceptions import MetadataNotAvailable
+from tidalapi.exceptions import MetadataNotAvailable, TooManyRequests
+from urllib3.util.retry import Retry
 
+from tidal_mcp.config import Settings
 from tidal_mcp.exceptions import (
     AuthenticationRequiredError,
     PartialPlaylistCreationError,
@@ -171,22 +179,124 @@ def _favorite_track_window(favorites: Any, limit: int, offset: int, total: int |
     )
 
 
+class _ReadRetry(Retry):
+    RETRY_AFTER_STATUS_CODES = frozenset({429, 502, 503, 504})
+
+
+class _TimeoutAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, settings: Settings) -> None:
+        self.timeout = settings.http_timeout_seconds
+        super().__init__(
+            max_retries=_ReadRetry(
+                total=settings.http_max_retries,
+                connect=0,
+                read=0,
+                other=0,
+                allowed_methods={"GET"},
+                status_forcelist=_ReadRetry.RETRY_AFTER_STATUS_CODES,
+                backoff_factor=0.25,
+                backoff_max=5,
+                retry_after_max=5,
+                raise_on_status=False,
+            )
+        )
+
+    def send(self, request: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self.timeout
+        return super().send(request, **kwargs)
+
+
+def configure_http(session: tidalapi.Session, settings: Settings) -> None:
+    transport = getattr(session, "request_session", None)
+    if isinstance(transport, requests.Session):
+        for prefix in ("http://", "https://"):
+            transport.mount(prefix, _TimeoutAdapter(settings))
+
+
 class TidalClient:
     """Authenticated TIDAL operations with stable model conversion."""
 
-    def __init__(self, session: tidalapi.Session) -> None:
+    def __init__(
+        self,
+        session: tidalapi.Session,
+        settings: Settings | None = None,
+        cache_marker_path: Path | None = None,
+    ) -> None:
         self.session = session
+        self._settings = settings or Settings.from_environment()
+        self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._cache_lock = RLock()
+        self._generation = 0
+        self._marker = cache_marker_path
+        self._marker_stat: tuple[int, int, int] | None = None
+        configure_http(session, self._settings)
+
+    def _cached(self, name: str, params: Any, fetch: Callable[[], Any]) -> Any:
+        if not self._settings.cache_ttl_seconds:
+            return fetch()
+        key = json.dumps([name, params], sort_keys=True)
+        with self._cache_lock:
+            if self._marker is not None:
+                try:
+                    stat = self._marker.stat()
+                    fingerprint = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+                except OSError:
+                    fingerprint = None
+                if fingerprint != self._marker_stat:
+                    self._generation += 1
+                    self._cache.clear()
+                    self._marker_stat = fingerprint
+            generation = self._generation
+            entry = self._cache.get(key)
+            if entry and time.monotonic() < entry[0]:
+                self._cache.move_to_end(key)
+                return deepcopy(entry[1])
+        result = fetch()
+        with self._cache_lock:
+            if generation == self._generation:
+                self._cache[key] = (
+                    time.monotonic() + self._settings.cache_ttl_seconds,
+                    deepcopy(result),
+                )
+                self._cache.move_to_end(key)
+                if len(self._cache) > self._settings.cache_max_entries:
+                    self._cache.popitem(last=False)
+        return result
+
+    def _invalidate(self) -> None:
+        with self._cache_lock:
+            self._generation += 1
+            self._cache.clear()
+            if self._marker is not None:
+                temporary = self._marker.with_name(f".cache-{uuid4().hex}")
+                try:
+                    temporary.write_text(temporary.name)
+                    temporary.replace(self._marker)
+                except OSError:
+                    with suppress(OSError):
+                        temporary.unlink(missing_ok=True)
 
     @classmethod
-    def from_session_file(cls, session_file: Path) -> TidalClient:
+    def from_session_file(
+        cls,
+        session_file: Path,
+        settings: Settings | None = None,
+        cache_marker_path: Path | None = None,
+    ) -> TidalClient:
         if not session_file.exists():
             raise AuthenticationRequiredError(
                 "No TIDAL session exists. Run the `tidal-auth` command first."
             )
         session = tidalapi.Session()
+        client = cls(session, settings, cache_marker_path)
         try:
-            session.load_session_from_file(session_file)
-        except requests.RequestException as exc:
+            loaded = session.load_session_from_file(session_file)
+        except (requests.RequestException, TooManyRequests) as exc:
+            if getattr(getattr(exc, "response", None), "status_code", None) in (401, 403):
+                raise AuthenticationRequiredError(
+                    "The TIDAL session expired. Run the `tidal-auth` command again."
+                ) from exc
             LOGGER.info("Could not reach TIDAL while loading the session (%s)", type(exc).__name__)
             raise TidalClientError(
                 "TIDAL could not restore the saved session because the network request failed. "
@@ -197,19 +307,41 @@ class TidalClient:
             raise AuthenticationRequiredError(
                 "The TIDAL session is unreadable. Run `tidal-auth` again."
             ) from exc
+        if loaded is False:
+            raise AuthenticationRequiredError(
+                "The saved TIDAL session is unreadable or invalid. Run `tidal-auth` again."
+            )
+
+        # check_login reduces HTTP responses to a boolean. Preserve outage errors
+        # before tidalapi discards their status.
+        def check_response(response: requests.Response, **_: Any) -> None:
+            if response.status_code == 429 or response.status_code >= 500:
+                response.raise_for_status()
+
+        transport = getattr(session, "request_session", None)
+        hooks = transport.hooks["response"] if isinstance(transport, requests.Session) else []
+        hooks.append(check_response)
         try:
             authenticated = session.check_login()
         except Exception as exc:
+            if isinstance(exc, requests.HTTPError) and getattr(
+                exc.response, "status_code", None
+            ) in (401, 403):
+                raise AuthenticationRequiredError(
+                    "The TIDAL session expired. Run the `tidal-auth` command again."
+                ) from exc
             LOGGER.info("Could not validate the TIDAL session (%s)", type(exc).__name__)
             raise TidalClientError(
                 "TIDAL could not validate the saved session. Check network access and try again; "
                 "do not re-authenticate unless TIDAL reports that the session expired."
             ) from exc
+        finally:
+            hooks.remove(check_response)
         if not authenticated:
             raise AuthenticationRequiredError(
                 "The TIDAL session expired. Run the `tidal-auth` command again."
             )
-        return cls(session)
+        return client
 
     @staticmethod
     def authentication_status(session_file: Path, login_command: str) -> AuthStatus:
@@ -294,6 +426,13 @@ class TidalClient:
         )
 
     def list_favorite_tracks(self, limit: int, offset: int) -> TrackPage:
+        return self._cached(
+            "list_favorite_tracks",
+            [limit, offset],
+            lambda: self._list_favorite_tracks(limit, offset),
+        )
+
+    def _list_favorite_tracks(self, limit: int, offset: int) -> TrackPage:
         try:
             favorites = self.session.user.favorites
             total = self._favorites_count(favorites, "get_tracks_count")
@@ -334,6 +473,11 @@ class TidalClient:
             self._raise_operation_error("read all tracks for playlist recommendations", exc)
 
     def list_playlists(self, limit: int, offset: int) -> PlaylistPage:
+        return self._cached(
+            "list_playlists", [limit, offset], lambda: self._list_playlists(limit, offset)
+        )
+
+    def _list_playlists(self, limit: int, offset: int) -> PlaylistPage:
         try:
             try:
                 items = self.session.user.playlists(limit=limit + 1, offset=offset)
@@ -353,6 +497,13 @@ class TidalClient:
         )
 
     def get_playlist_tracks(self, playlist_id: str, limit: int, offset: int) -> TrackPage:
+        return self._cached(
+            "get_playlist_tracks",
+            [playlist_id, limit, offset],
+            lambda: self._get_playlist_tracks(playlist_id, limit, offset),
+        )
+
+    def _get_playlist_tracks(self, playlist_id: str, limit: int, offset: int) -> TrackPage:
         try:
             playlist = self._resolve_playlist(playlist_id)
             return self._playlist_page(playlist, limit, offset)
@@ -440,8 +591,12 @@ class TidalClient:
                     else:
                         truncated = bool(page.has_more and page.next_offset is not None)
                     break
-                if total is None and (not page.has_more or page.next_offset is None):
-                    break
+                if total is None:
+                    if not page.has_more or page.next_offset is None:
+                        break
+                    if pages >= max_items:
+                        truncated = True
+                        break
         except TidalMCPError:
             raise
         except Exception as exc:
@@ -529,20 +684,27 @@ class TidalClient:
         """
         try:
             left_playlist = self._resolve_playlist(left_playlist_id)
-            right_playlist = self._resolve_playlist(right_playlist_id)
             left = self._collect_playlist(left_playlist_id, max_items, 50, playlist=left_playlist)
-            right = self._collect_playlist(
-                right_playlist_id, max_items, 50, playlist=right_playlist
-            )
+            if left_playlist_id == right_playlist_id:
+                right_playlist, right = left_playlist, left
+            else:
+                right_playlist = self._resolve_playlist(right_playlist_id)
+                right = self._collect_playlist(
+                    right_playlist_id, max_items, 50, playlist=right_playlist
+                )
         except TidalMCPError:
             raise
         except Exception as exc:
             self._raise_operation_error("compare those playlists", exc)
 
+        representatives: dict[tuple[str, str], Track] = {}
+
         def index(tracks: list[Track]) -> dict[tuple[str, str], list[str]]:
             grouped: dict[tuple[str, str], list[str]] = {}
             for track in tracks:
-                grouped.setdefault(self._comparison_key(track), []).append(track.id)
+                key = self._comparison_key(track)
+                representatives.setdefault(key, track)
+                grouped.setdefault(key, []).append(track.id)
             return grouped
 
         left_index = index(left.items)
@@ -551,14 +713,10 @@ class TidalClient:
         def entry(
             key: tuple[str, str], left_ids: list[str], right_ids: list[str]
         ) -> ComparisonEntry:
-            sample = left_ids + right_ids
-            source = next(
-                (track for track in [*left.items, *right.items] if track.id == sample[0]),
-                None,
-            )
+            source = representatives[key]
             return ComparisonEntry(
-                title=source.title if source is not None else key[0],
-                artist=source.artist if source is not None else key[1],
+                title=source.title,
+                artist=source.artist,
                 left_track_ids=left_ids,
                 right_track_ids=right_ids,
             )
@@ -613,6 +771,7 @@ class TidalClient:
 
         artist_counts: Counter[str] = Counter()
         decade_counts: Counter[str] = Counter()
+        representatives: dict[tuple[str, str], Track] = {}
         duplicate_ids: dict[tuple[str, str], list[str]] = {}
         duration = 0
         explicit = 0
@@ -631,20 +790,13 @@ class TidalClient:
             else:
                 without_release_date += 1
             key = (track.title.strip().casefold(), track.artist.strip().casefold())
+            representatives.setdefault(key, track)
             duplicate_ids.setdefault(key, []).append(track.id)
 
         duplicates = [
             DuplicateTrack(
-                title=next(
-                    track.title
-                    for track in collected.items
-                    if (track.title.strip().casefold(), track.artist.strip().casefold()) == key
-                ),
-                artist=next(
-                    track.artist
-                    for track in collected.items
-                    if (track.title.strip().casefold(), track.artist.strip().casefold()) == key
-                ),
+                title=representatives[key].title,
+                artist=representatives[key].artist,
                 occurrences=len(ids),
                 track_ids=ids,
             )
@@ -683,13 +835,18 @@ class TidalClient:
             self._raise_operation_error(f"get radio recommendations for track {track_id}", exc)
 
     def resolve_tracks(self, track_ids: Sequence[str]) -> list[Track]:
-        resolved: list[Track] = []
-        for track_id in track_ids:
+        return self._cached(
+            "resolve_tracks", list(track_ids), lambda: self._resolve_tracks(track_ids)
+        )
+
+    def _resolve_tracks(self, track_ids: Sequence[str]) -> list[Track]:
+        resolved: dict[str, Track] = {}
+        for track_id in dict.fromkeys(track_ids):
             try:
-                resolved.append(format_track(self.session.track(track_id)))
+                resolved[track_id] = format_track(self.session.track(track_id))
             except Exception as exc:
                 self._raise_operation_error(f"resolve track {track_id}", exc)
-        return resolved
+        return [resolved[track_id] for track_id in track_ids]
 
     def create_playlist(
         self,
@@ -698,7 +855,15 @@ class TidalClient:
         track_ids: Sequence[str],
     ) -> CommitPlaylistResult:
         try:
-            playlist_object = self.session.user.create_playlist(title, description)
+            return self._create_playlist(title, description, track_ids)
+        finally:
+            self._invalidate()
+
+    def _create_playlist(
+        self, title: str, description: str, track_ids: Sequence[str], *parent: str
+    ) -> CommitPlaylistResult:
+        try:
+            playlist_object = self.session.user.create_playlist(title, description, *parent)
         except Exception as exc:
             self._raise_operation_error("create the playlist", exc)
 
@@ -734,15 +899,21 @@ class TidalClient:
                 "Playlist created but tracks could not be added (%s)",
                 type(exc).__name__,
             )
+            warning = "The playlist exists. Inspect it before attempting another create operation."
+            try:
+                refreshed = self.session.playlist(playlist_object.id)
+                count = self._count_from_playlist(refreshed)
+                added_count = int(refreshed.num_tracks) if count is None else count
+            except Exception:
+                added_count = 0
+                warning = "The added track count could not be confirmed. " + warning
             result = CommitPlaylistResult(
                 status="partial",
                 message=(f"Created playlist {title!r}, but TIDAL failed while adding its tracks."),
                 playlist=format_playlist(playlist_object),
                 tracks_requested=len(track_ids),
-                tracks_added=0,
-                warning=(
-                    "The playlist exists. Inspect it before attempting another create operation."
-                ),
+                tracks_added=added_count,
+                warning=warning,
             )
             raise PartialPlaylistCreationError(result) from exc
         return result
@@ -837,7 +1008,10 @@ class TidalClient:
             params["limit"],
             params["offset"],
         )
-        return [item.get() if type(item).__name__ == "PageItem" else item for item in raw]
+        return [
+            item.get() if type(item).__name__ == "PageItem" else item
+            for item in raw[: params["limit"]]
+        ] + raw[params["limit"] :]
 
     def _page_links(self, params: dict[str, Any]) -> list[Any]:
         return self._slice(
@@ -889,7 +1063,10 @@ class TidalClient:
         """
         items = list(_sequence(getattr(self.session.mixv2(params["mix_id"]), "_items", None)))
         raw = self._slice(items, params["limit"], params["offset"])
-        return [item.get() if type(item).__name__ == "PageItem" else item for item in raw]
+        return [
+            item.get() if type(item).__name__ == "PageItem" else item
+            for item in raw[: params["limit"]]
+        ] + raw[params["limit"] :]
 
     def _open_page_link(self, params: dict[str, Any]) -> Any:
         links = self._page_links({**params, "limit": 1, "offset": params["link_index"]})
@@ -901,6 +1078,15 @@ class TidalClient:
 
     def execute_read(self, operation: str, params: dict[str, Any]) -> CatalogResult:
         """Execute one allowlisted read operation and return a stable public envelope."""
+        if operation in {
+            "tidal_get_track_url",
+            "tidal_get_video_url",
+            "tidal_get_track_playback_info",
+        }:
+            return self._execute_read(operation, params)
+        return self._cached(operation, params, lambda: self._execute_read(operation, params))
+
+    def _execute_read(self, operation: str, params: dict[str, Any]) -> CatalogResult:
         p = params
         if operation in _CAPPED_LIMIT_OPERATIONS and params.get("limit") is not None:
             p = {**params, "limit": min(params["limit"], _PROVIDER_MAX_LIMIT)}
@@ -1081,10 +1267,14 @@ class TidalClient:
         preview: dict[str, Any] = {"action": action, "parameters": payload}
         try:
             if action == "create_playlist":
-                preview["tracks"] = [
-                    public_item(self.session.track(track_id)).model_dump(exclude_none=True)
-                    for track_id in payload.get("track_ids") or []
-                ]
+                ids = payload.get("track_ids") or []
+                tracks = {
+                    track_id: public_item(self.session.track(track_id)).model_dump(
+                        exclude_none=True
+                    )
+                    for track_id in dict.fromkeys(ids)
+                }
+                preview["tracks"] = [tracks[track_id] for track_id in ids]
             elif playlist_id := payload.get("playlist_id"):
                 preview["target"] = public_item(self.session.playlist(playlist_id)).model_dump(
                     exclude_none=True
@@ -1099,6 +1289,12 @@ class TidalClient:
 
     def execute_mutation(self, action: str, payload: dict[str, Any]) -> MutationResult:
         """Execute one allowlisted mutation after the server has claimed its approval token."""
+        try:
+            return self._execute_mutation(action, payload)
+        finally:
+            self._invalidate()
+
+    def _execute_mutation(self, action: str, payload: dict[str, Any]) -> MutationResult:
         p = payload
         s = self.session
         favorites = s.user.favorites
@@ -1210,18 +1406,11 @@ class TidalClient:
         )
 
     def _create_playlist_action(self, payload: dict[str, Any]) -> CommitPlaylistResult:
-        playlist = self.session.user.create_playlist(
-            payload["title"], payload["description"], payload["parent_folder_id"]
-        )
-        track_ids = payload.get("track_ids") or []
-        if track_ids:
-            playlist.add(track_ids)
-        return CommitPlaylistResult(
-            status="success",
-            message=f"Created playlist {payload['title']!r}.",
-            playlist=format_playlist(playlist),
-            tracks_requested=len(track_ids),
-            tracks_added=len(track_ids),
+        return self._create_playlist(
+            payload["title"],
+            payload["description"],
+            payload.get("track_ids") or [],
+            payload["parent_folder_id"],
         )
 
     @staticmethod

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, is_dataclass
+from dataclasses import fields, is_dataclass
 from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
 from tidal_mcp.models import Album, Artist, CatalogResult, Playlist, PublicItem, Track
+
+MAX_NESTED_LIST_ITEMS = 50
+MAX_NESTED_DICT_KEYS = 50
 
 
 def _value(obj: Any, name: str, default: Any = None) -> Any:
@@ -16,6 +19,11 @@ def _value(obj: Any, name: str, default: Any = None) -> Any:
     except Exception:
         return default
     return default if value is None else value
+
+
+def _name_or(obj: Any, fallback: str, default: Any = None) -> Any:
+    name = _value(obj, "name")
+    return name if name is not None else _value(obj, fallback, default)
 
 
 def _identifier(obj: Any) -> str | None:
@@ -45,10 +53,10 @@ def format_track(item: Any, *, source_seed_ids: list[str] | None = None) -> Trac
     )
     return Track(
         id=track_id,
-        title=str(_value(item, "name", _value(item, "title", "Unknown Track"))),
+        title=str(_name_or(item, "title", "Unknown Track")),
         artist=str(_value(artist, "name", "Unknown Artist")),
         artist_id=_identifier(artist),
-        album=_text(_value(album, "name", _value(album, "title"))),
+        album=_text(_name_or(album, "title")),
         album_id=_identifier(album),
         duration_seconds=_value(item, "duration"),
         explicit=_value(item, "explicit"),
@@ -66,7 +74,7 @@ def format_album(item: Any) -> Album:
         raise ValueError("TIDAL returned an album without an id")
     return Album(
         id=album_id,
-        title=str(_value(item, "name", _value(item, "title", "Unknown Album"))),
+        title=str(_name_or(item, "title", "Unknown Album")),
         artist=_text(_value(artist, "name")),
         artist_id=_identifier(artist),
         release_date=_text(_value(item, "release_date")),
@@ -95,9 +103,9 @@ def format_playlist(item: Any) -> Playlist:
         raise ValueError("TIDAL returned a playlist without an id")
     return Playlist(
         id=playlist_id,
-        title=str(_value(item, "name", _value(item, "title", "Untitled Playlist"))),
+        title=str(_name_or(item, "title", "Untitled Playlist")),
         description=_text(_value(item, "description")),
-        creator=_text(_value(creator, "name", _value(creator, "username"))),
+        creator=_text(_name_or(creator, "username")),
         track_count=_value(item, "num_tracks"),
         duration_seconds=_value(item, "duration"),
         created_at=_text(_value(item, "created")),
@@ -185,15 +193,31 @@ def _safe_json(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, Enum):
         return _safe_json(value.value, depth=depth + 1)
     if isinstance(value, (list, tuple)):
+        if depth > 0 and len(value) > MAX_NESTED_LIST_ITEMS:
+            items = [_safe_json(item, depth=depth + 1) for item in value[:MAX_NESTED_LIST_ITEMS]]
+            items.append({"truncated": True, "omitted_items": len(value) - MAX_NESTED_LIST_ITEMS})
+            return items
         return [_safe_json(item, depth=depth + 1) for item in value]
     if isinstance(value, dict):
-        return {
-            str(key): _safe_json(item, depth=depth + 1)
-            for key, item in value.items()
-            if not str(key).startswith("_")
-        }
+        result = {}
+        omitted = 0
+        for key, item in value.items():
+            name = str(key)
+            if name.startswith("_"):
+                continue
+            if depth > 0 and len(result) >= MAX_NESTED_DICT_KEYS:
+                omitted += 1
+            else:
+                result[name] = _safe_json(item, depth=depth + 1)
+        if omitted:
+            result["_truncated_keys"] = omitted
+        return result
     if is_dataclass(value):
-        return _safe_json(asdict(value), depth=depth + 1)
+        return {
+            field.name: _safe_json(getattr(value, field.name), depth=depth + 1)
+            for field in fields(value)
+            if not field.name.startswith("_")
+        }
     return public_item(value, depth=depth + 1).model_dump(exclude_none=True)
 
 
@@ -206,9 +230,9 @@ def public_item(item: Any, *, depth: int = 0) -> PublicItem:
             id=_text(_value(item, "api_path")),
             title=_text(_value(item, "title")),
             details={
-                field: _safe_json(_value(item, field), depth=depth + 1)
+                field: _safe_json(raw, depth=depth + 1)
                 for field in ("icon", "image_id")
-                if _value(item, field) is not None
+                if (raw := _value(item, field)) is not None
             },
         )
     if class_name == "PageItem":
@@ -217,9 +241,9 @@ def public_item(item: Any, *, depth: int = 0) -> PublicItem:
             id=_text(_value(item, "artifact_id")),
             title=_text(_value(item, "header")),
             details={
-                field: _safe_json(_value(item, field), depth=depth + 1)
+                field: _safe_json(raw, depth=depth + 1)
                 for field in ("short_header", "short_sub_header", "type", "text", "featured")
-                if _value(item, field) is not None
+                if (raw := _value(item, field)) is not None
             },
         )
     if class_name == "Track":
@@ -261,9 +285,9 @@ def public_item(item: Any, *, depth: int = 0) -> PublicItem:
 
     fields = _PUBLIC_FIELDS.get(class_name, ())
     details = {
-        field: _safe_json(_value(item, field), depth=depth + 1)
+        field: _safe_json(raw, depth=depth + 1)
         for field in fields
-        if _value(item, field) is not None
+        if (raw := _value(item, field)) is not None
     }
     if "items" in details and _value(item, "_more") is not None:
         details["show_more_available"] = True
@@ -308,10 +332,11 @@ def format_catalog_result(
         counted_more = total is not None and limit is not None and (offset or 0) + limit < total
         has_more = over_fetched or counted_more
         selected = value[:limit] if limit is not None else value
+        items = [public_item(item) for item in selected if item is not None]
         return CatalogResult(
             operation=operation,
-            items=[public_item(item) for item in selected if item is not None],
-            count=len(selected),
+            items=items,
+            count=len(items),
             limit=limit,
             offset=offset,
             has_more=has_more,

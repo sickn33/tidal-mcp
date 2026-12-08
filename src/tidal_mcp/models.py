@@ -355,5 +355,6 @@ class ActionDraftRecord(StrictModel):
     created_at: str
     expires_at: str
     state: Literal["pending", "committing", "committed", "failed"] = "pending"
+    account_id: str | None = None
     result: MutationResult | None = None
     failure_message: str | None = None

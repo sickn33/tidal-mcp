@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from mcp import Client
+from mcp.server.mcpserver.exceptions import ToolError
 
 from tests.fakes import FakeMusicClient
 from tidal_mcp.catalog import MUTATION_TOOL_SPECS, READ_TOOL_SPECS, all_tool_names
@@ -689,5 +690,61 @@ def test_export_analysis_reports_failures_as_safe_tool_errors(tmp_path: Path) ->
             )
             assert comparison.is_error is True
             assert "safe analysis failure" in comparison.content[0].text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("tidal_search_favorite_tracks", {"query": "track"}),
+        ("tidal_recommend_for_playlist", {"playlist_id": "playlist-1"}),
+    ],
+)
+def test_discovery_handlers_success_and_connection_failure(tmp_path, name, arguments):
+    runtime, _ = make_runtime(tmp_path)
+
+    async def scenario():
+        server = create_server(runtime)
+        assert not (await server.call_tool(name, arguments)).is_error
+        runtime._client = None
+
+        def unavailable():
+            raise TidalClientError("session unavailable")
+
+        runtime.client_factory = unavailable
+        with pytest.raises(ToolError, match="session unavailable"):
+            await server.call_tool(name, arguments)
+
+    asyncio.run(scenario())
+
+
+def test_lazy_default_is_cached_and_factory_is_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tidal_mcp import server
+
+    monkeypatch.setattr(server, "_default_mcp", None)
+    independent = create_server()
+    assert server._default_mcp is None
+    with pytest.raises(AttributeError, match="missing_attribute"):
+        _ = server.missing_attribute
+    from tidal_mcp.server import mcp
+
+    assert mcp is server.mcp
+    assert mcp is not independent
+
+
+def test_preview_id_lists_reject_empty_and_oversized_elements(tmp_path: Path) -> None:
+    runtime, _ = make_runtime(tmp_path)
+
+    async def scenario() -> None:
+        async with Client(create_server(runtime)) as client:
+            for name, extra in (
+                ("tidal_preview_favorite_track", {}),
+                ("tidal_preview_create_playlist", {"title": "Sample"}),
+            ):
+                for invalid in ("", "x" * 161):
+                    result = await client.call_tool(name, {**extra, "track_ids": ["12", invalid]})
+                    assert result.is_error
+                    assert "track_ids" in result.content[0].text
 
     asyncio.run(scenario())

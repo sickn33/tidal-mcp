@@ -31,6 +31,19 @@ def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
     return parsed
 
 
+def _env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if not minimum <= parsed <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return parsed
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Runtime settings for the local MCP server."""
@@ -40,6 +53,11 @@ class Settings:
     export_dir: Path | None = None
     writes_enabled: bool = False
     draft_ttl_seconds: int = 900
+
+    http_timeout_seconds: float = 30.0
+    http_max_retries: int = 2
+    cache_ttl_seconds: float = 30.0
+    cache_max_entries: int = 256
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -58,6 +76,16 @@ class Settings:
             data_dir=data_dir,
             session_file=session_file,
             export_dir=Path(export_value).expanduser() if export_value else None,
+            http_timeout_seconds=_env_float(
+                "TIDAL_MCP_HTTP_TIMEOUT_SECONDS", 30, minimum=0.001, maximum=600
+            ),
+            http_max_retries=_env_int("TIDAL_MCP_HTTP_MAX_RETRIES", 2, minimum=0, maximum=10),
+            cache_ttl_seconds=_env_float(
+                "TIDAL_MCP_CACHE_TTL_SECONDS", 30, minimum=0, maximum=3600
+            ),
+            cache_max_entries=_env_int(
+                "TIDAL_MCP_CACHE_MAX_ENTRIES", 256, minimum=1, maximum=65536
+            ),
             writes_enabled=_env_bool("TIDAL_MCP_ENABLE_WRITES"),
             draft_ttl_seconds=_env_int(
                 "TIDAL_MCP_DRAFT_TTL_SECONDS",

@@ -310,3 +310,58 @@ def test_simultaneous_first_reads_share_session_and_keep_event_loop_available(
 
     asyncio.run(scenario())
     assert len(threads) == 1 and threads[0] != threading.get_ident()
+
+
+def test_playlist_counts_matches_after_limit_and_merges_all_sources() -> None:
+    from tidal_mcp.discovery import recommend_for_playlist
+    from tidal_mcp.formatting import format_track
+
+    def track(identifier, source, code=None):
+        item = api_track(identifier)
+        item.isrc = code
+        return format_track(item, source_seed_ids=[source])
+
+    client = Mock()
+    client.complete_playlist_tracks.return_value = [
+        track("a", "a", "USAAA2400001"),
+        track("b", "b"),
+        track("c", "c"),
+    ]
+    client.get_track_radio.side_effect = [
+        [track("accepted", "a")],
+        [track("accepted", "b"), track("surplus", "b")],
+        [track("accepted", "c"), track("late-match", "c", "USAAA2400001")],
+    ]
+    result = recommend_for_playlist(client, "playlist", 10, 3, 10, 1, None)
+    assert [item.source_seed_ids for item in result.items] == [["a", "b", "c"]]
+    assert result.already_in_playlist_count == 1
+    assert result.filtered_out_count == 2
+
+
+def test_only_eligible_tracks_consume_artist_and_recording_slots() -> None:
+    from tidal_mcp.filtering import filter_recommendations
+    from tidal_mcp.formatting import format_track
+    from tidal_mcp.models import RecommendationFilters
+
+    base = format_track(api_track("track"))
+    tracks = [
+        base.model_copy(update={"duration_seconds": duration, "release_date": year})
+        for duration, year in [
+            (1, "2024"),
+            (200, "2024"),
+            (100, None),
+            (100, "oops"),
+            (100, "2022"),
+            (100, "2026"),
+            (100, "2024"),
+            (100, "2025"),
+        ]
+    ]
+    filters = RecommendationFilters(
+        release_year_min=2023,
+        release_year_max=2025,
+        duration_seconds_min=90,
+        duration_seconds_max=190,
+        max_tracks_per_artist=1,
+    )
+    assert filter_recommendations(tracks, filters, distinct_recordings=True) == ([tracks[6]], 7)

@@ -317,7 +317,8 @@ def test_authentication_status_reports_valid_user_without_username(
     assert status.username is None
 
 
-def test_legacy_read_fallbacks_and_safe_failures() -> None:
+def test_legacy_read_fallbacks_and_safe_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TIDAL_MCP_CACHE_TTL_SECONDS", "0")
     session = FakeSession()
 
     def legacy_tracks(**kwargs: object) -> list[SimpleNamespace]:

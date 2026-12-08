@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 Identifier = Annotated[str, Field(min_length=1, max_length=160)]
-IdentifierList = Annotated[list[str], Field(min_length=1, max_length=500)]
+IdentifierList = Annotated[list[Identifier], Field(min_length=1, max_length=500)]
 Limit = Annotated[int, Field(ge=1, le=100)]
 Offset = Annotated[int, Field(ge=0, le=100_000)]
 Dimension = Annotated[int, Field(ge=80, le=3000)]
@@ -506,7 +506,7 @@ MUTATION_TOOL_SPECS: tuple[MutationToolSpec, ...] = (
         False,
         (
             p("title", Title),
-            p("track_ids", Annotated[list[str] | None, Field(max_length=500)], None),
+            p("track_ids", Annotated[list[Identifier] | None, Field(max_length=500)], None),
             p("description", Description, ""),
             p("parent_folder_id", Identifier, "root"),
         ),

@@ -6,7 +6,7 @@ import unicodedata
 
 from tidal_mcp.client import MusicClient
 from tidal_mcp.exceptions import TidalClientError, TrackRadioUnavailableError
-from tidal_mcp.filtering import filter_recommendations, recording_code
+from tidal_mcp.filtering import _RecommendationFilter, filter_recommendations, recording_code
 from tidal_mcp.models import (
     AppliedRecommendationFilters,
     FavoriteTrackSearch,
@@ -25,7 +25,7 @@ def _search_text(value: str) -> str:
 def search_favorite_tracks(
     client: MusicClient, query: str, scan_limit: int, offset: int
 ) -> FavoriteTrackSearch:
-    terms = _search_text(query).split()
+    terms = dict.fromkeys(_search_text(query).split())
     if not terms:
         raise TidalClientError("Provide a title, artist, or album to search for.")
     page = client.favorite_track_window(scan_limit, offset)
@@ -50,6 +50,7 @@ def _radio_candidates(
     client: MusicClient, seed_ids: list[str], limit: int, *, skip_unavailable: bool
 ) -> tuple[list[Track], list[str]]:
     by_id: dict[str, Track] = {}
+    merged_sources: dict[str, dict[str, None]] = {}
     unavailable = []
     for seed_id in dict.fromkeys(seed_ids):
         try:
@@ -64,8 +65,11 @@ def _radio_candidates(
             if existing is None:
                 by_id[track.id] = track
             else:
-                sources = dict.fromkeys([*existing.source_seed_ids, *track.source_seed_ids])
-                by_id[track.id] = existing.model_copy(update={"source_seed_ids": list(sources)})
+                if track.id not in merged_sources:
+                    merged_sources[track.id] = dict.fromkeys(existing.source_seed_ids)
+                merged_sources[track.id].update(dict.fromkeys(track.source_seed_ids))
+    for track_id, sources in merged_sources.items():
+        by_id[track_id] = by_id[track_id].model_copy(update={"source_seed_ids": list(sources)})
     return list(by_id.values()), unavailable
 
 
@@ -120,14 +124,19 @@ def recommend_for_playlist(
     candidates, unavailable = _radio_candidates(
         client, seeds, limit_per_seed, skip_unavailable=True
     )
-    new = [
-        track
-        for track in candidates
-        if track.id not in playlist_ids and recording_code(track) not in playlist_codes
-    ]
     applied = _applied_filters(filters, seeds)
-    accepted, _ = filter_recommendations(new, applied, distinct_recordings=True)
-    returned = accepted[:max_results]
+    selection = _RecommendationFilter(applied)
+    returned = []
+    already_present = 0
+    for track in candidates:
+        if track.id in playlist_ids:
+            already_present += 1
+            continue
+        code = recording_code(track)
+        if code in playlist_codes:
+            already_present += 1
+        elif len(returned) < max_results and selection.accept(track, code):
+            returned.append(track)
     return PlaylistRecommendations(
         playlist_id=playlist_id,
         playlist_tracks_checked=len(tracks),
@@ -135,7 +144,7 @@ def recommend_for_playlist(
         unavailable_seed_ids=unavailable,
         items=returned,
         candidate_count=len(candidates),
-        already_in_playlist_count=len(candidates) - len(new),
+        already_in_playlist_count=already_present,
         returned_count=len(returned),
         filtered_out_count=len(candidates) - len(returned),
         filters=applied,

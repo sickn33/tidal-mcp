@@ -12,7 +12,7 @@ from pathlib import Path
 
 import tidalapi
 
-from tidal_mcp.client import TidalClient
+from tidal_mcp.client import TidalClient, configure_http
 from tidal_mcp.config import Settings, ensure_private_directory, secure_file
 
 
@@ -37,8 +37,9 @@ def _save_session_securely(session: tidalapi.Session, destination: Path) -> None
         secure_file(temporary)
         session.save_session_to_file(temporary)
         secure_file(temporary)
+        with temporary.open("r+b") as handle:
+            os.fsync(handle.fileno())
         os.replace(temporary, destination)
-        secure_file(destination)
     finally:
         if temporary is not None and temporary.exists():
             temporary.unlink()
@@ -47,6 +48,7 @@ def _save_session_securely(session: tidalapi.Session, destination: Path) -> None
 def authenticate(settings: Settings, *, open_browser: bool = True) -> int:
     try:
         session = tidalapi.Session()
+        configure_http(session, settings)
         login, future = session.login_oauth()
         url = _authorization_url(login)
         print("Open this TIDAL authorization link:")

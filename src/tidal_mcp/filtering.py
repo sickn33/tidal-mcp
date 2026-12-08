@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
 
 from tidal_mcp.models import RecommendationFilters, Track
 
@@ -22,6 +21,46 @@ def _year(value: str | None) -> int | None:
         return None
 
 
+class _RecommendationFilter:
+    def __init__(self, filters: RecommendationFilters) -> None:
+        self.filters = filters
+        self.excluded_ids = set(filters.exclude_track_ids)
+        self.seen_recordings: set[str] = set()
+        self.artist_counts: dict[str, int] = {}
+
+    def accept(self, track: Track, code: str | None) -> bool:
+        filters = self.filters
+        if track.id in self.excluded_ids or code in self.seen_recordings:
+            return False
+        if filters.explicit is not None and track.explicit is not filters.explicit:
+            return False
+        duration = track.duration_seconds
+        if filters.duration_seconds_min is not None and (
+            duration is None or duration < filters.duration_seconds_min
+        ):
+            return False
+        if filters.duration_seconds_max is not None and (
+            duration is None or duration > filters.duration_seconds_max
+        ):
+            return False
+        if filters.release_year_min is not None or filters.release_year_max is not None:
+            year = _year(track.release_date)
+            if year is None:
+                return False
+            if filters.release_year_min is not None and year < filters.release_year_min:
+                return False
+            if filters.release_year_max is not None and year > filters.release_year_max:
+                return False
+        artist = track.artist_id or track.artist.casefold()
+        count = self.artist_counts.get(artist, 0)
+        if count >= filters.max_tracks_per_artist:
+            return False
+        self.artist_counts[artist] = count + 1
+        if code is not None:
+            self.seen_recordings.add(code)
+        return True
+
+
 def filter_recommendations(
     tracks: list[Track],
     filters: RecommendationFilters,
@@ -29,47 +68,14 @@ def filter_recommendations(
     distinct_recordings: bool = False,
 ) -> tuple[list[Track], int]:
     """Apply strict metadata filters and per-artist diversity limits."""
-    excluded_ids = set(filters.exclude_track_ids)
-    seen_recordings: set[str] = set()
-    artist_counts: defaultdict[str, int] = defaultdict(int)
-    accepted: list[Track] = []
-    rejected = 0
-
+    selection = _RecommendationFilter(filters)
+    accepted = []
     for track in tracks:
-        release_year = _year(track.release_date)
-        artist_key = track.artist_id or track.artist.casefold()
-
-        keep = track.id not in excluded_ids
-        if filters.release_year_min is not None:
-            keep = keep and release_year is not None and release_year >= filters.release_year_min
-        if filters.release_year_max is not None:
-            keep = keep and release_year is not None and release_year <= filters.release_year_max
-        if filters.duration_seconds_min is not None:
-            keep = (
-                keep
-                and track.duration_seconds is not None
-                and track.duration_seconds >= filters.duration_seconds_min
-            )
-        if filters.duration_seconds_max is not None:
-            keep = (
-                keep
-                and track.duration_seconds is not None
-                and track.duration_seconds <= filters.duration_seconds_max
-            )
-        if filters.explicit is not None:
-            keep = keep and track.explicit is not None and track.explicit is filters.explicit
-        if artist_counts[artist_key] >= filters.max_tracks_per_artist:
-            keep = False
-        code = recording_code(track) if distinct_recordings else None
-        if code in seen_recordings:
-            keep = False
-
-        if keep:
-            if code is not None:
-                seen_recordings.add(code)
-            artist_counts[artist_key] += 1
+        code = (
+            recording_code(track)
+            if distinct_recordings and track.id not in selection.excluded_ids
+            else None
+        )
+        if selection.accept(track, code):
             accepted.append(track)
-        else:
-            rejected += 1
-
-    return accepted, rejected
+    return accepted, len(tracks) - len(accepted)

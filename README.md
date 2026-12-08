@@ -181,6 +181,10 @@ an unrestricted private-endpoint proxy.
 | `TIDAL_MCP_DATA_DIR` | OS application-data directory | Session and draft root |
 | `TIDAL_MCP_SESSION_FILE` | `<data-dir>/session.json` | Override the OAuth session path |
 | `TIDAL_MCP_DRAFT_TTL_SECONDS` | `900` | Approval lifetime, between 60 and 3600 seconds |
+| `TIDAL_MCP_HTTP_TIMEOUT_SECONDS` | `30` | HTTP timeout in seconds (0.001–600) |
+| `TIDAL_MCP_HTTP_MAX_RETRIES` | `2` | Maximum HTTP retries (0–10) |
+| `TIDAL_MCP_CACHE_TTL_SECONDS` | `30` | Cache lifetime in seconds (0–3600). Set to 0 to disable caching |
+| `TIDAL_MCP_CACHE_MAX_ENTRIES` | `256` | Maximum cached entries (1–65536) |
 | `TIDAL_MCP_EXPORT_DIR` | `<data-dir>/exports` | Where `tidal_export_playlist` writes; created privately |
 
 New private directories use mode `0700` and sensitive files use `0600` on systems supporting POSIX
@@ -218,7 +222,7 @@ Release maintainers can test the exact public npm package through the same MCP c
 uv run python scripts/smoke_live_read_only.py \
   --command npx \
   --server-arg=-y \
-  --server-arg=@sickn33/tidal-mcp@1.5.0
+  --server-arg=@sickn33/tidal-mcp@1.6.0
 ```
 
 The deterministic [evaluation suite](docs/EVALUATION.md) and the dated
@@ -249,7 +253,7 @@ directories.
 
 ## Project status
 
-Version **1.5.0** adds saved-track search and playlist-seeded recommendations, bringing the server to 124 tools.
+Version **1.6.0** improves read performance, startup latency, and draft commit safety across the existing 124 tools.
 
 ## License, attribution, and trademark notice
 
