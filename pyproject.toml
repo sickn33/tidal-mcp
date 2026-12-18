@@ -33,7 +33,7 @@ dependencies = [
     "platformdirs>=4.4,<5",
     "pydantic>=2.12,<3",
     "requests>=2.34.2,<3",
-    "tidalapi==0.8.11",
+    "tidalapi==0.9.0",
     "urllib3>=2.8.0,<3",
 ]
 
